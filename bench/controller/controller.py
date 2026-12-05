@@ -6,7 +6,7 @@ What it does, in a loop:
 
 * Watches PR comments for `/benchmark <sha>` (provisional score: one run) and
   `/benchmark <sha> final` (final score: one full run, then FINAL_RUNS - 1
-  confirm-only runs at that level, each on a fresh droplet; the score is the
+  confirm-only runs at that level, each after a fresh wipe; the score is the
   median). The commenter must have admin or
   maintain permission, and <sha> must be a prefix of the PR's current head, so
   an approval always refers to the exact code that was reviewed.
@@ -453,7 +453,7 @@ class Controller:
         log(f"cancelling {job['id']}: {reason}")
         job["cancelled"] = reason
         try:
-            os.killpg(self.proc.pid, signal.SIGTERM)  # cloud-bench's trap destroys the droplet
+            os.killpg(self.proc.pid, signal.SIGTERM)  # cloud-bench's trap locks the droplet down
         except ProcessLookupError:
             pass
 
@@ -547,7 +547,7 @@ class Controller:
         fence = "`" * 3
         lines = [FINAL_MARKER, f"## Final benchmark: `{job['name']}` ({job['mode']})", "", headline, "",
                  f"Commit `{sha[:12]}`. Run 1 searches for the limit. The other runs confirm at run 1's "
-                 "level (stepping down if needed), each on a fresh droplet.", "",
+                 "level (stepping down if needed), each after wiping the benchmark droplet.", "",
                  "| Run | Users |", "|---|---:|"]
         lines += [f"| {s['run']} | {s['score'] if s['score'] is not None else 'no score'} |"
                   for s in job["scores"]]
@@ -648,7 +648,7 @@ class Controller:
                 time.sleep(10)
             time.sleep(2)
         if self.proc and self.proc.poll() is None:
-            log("stopping: terminating the running benchmark (its droplet gets destroyed)")
+            log("stopping: terminating the running benchmark")
             os.killpg(self.proc.pid, signal.SIGTERM)
             try:
                 self.proc.wait(timeout=540)

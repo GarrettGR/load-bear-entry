@@ -4,14 +4,24 @@
     do_infra.py loadgens ensure   # create missing load generators, print their private IPs
     do_infra.py loadgens list     # print private IPs of existing load generators
     do_infra.py loadgens delete   # delete all load generators
+    do_infra.py bench ensure      # create or wipe the benchmark droplet, print its private IP
+    do_infra.py bench lockdown    # cut the benchmark droplet off from the internet
+    do_infra.py bench delete      # delete the benchmark droplet and its firewall
     do_infra.py janitor           # delete per-run leftovers older than MAX_AGE_HOURS
 
 Load generators are long-lived (the controller deletes them after they've been
-idle for a while), so they're managed here rather than in a per-run terraform
-state. Per-run benchmark droplets are created by bench/terraform.
+idle for a while).
+
+There is one benchmark droplet, load-bear-bench, and every entry is measured on
+it. Two droplets of the same size can sit on hosts with different CPUs, and the
+same entry has scored 50% apart on two of them. "bench ensure" wipes it with
+DigitalOcean's rebuild action, which reinstalls the image but leaves the droplet
+on the same physical host. Nothing deletes it automatically: a new droplet is a
+new host, and scores from before and after can't be compared.
 
 Env: DIGITALOCEAN_TOKEN (required), REGION (nyc1), LOADGEN_SIZE (c-8),
-LOADGEN_COUNT (2), IMAGE (ubuntu-24-04-x64), PROJECT_NAME (Load Bear),
+LOADGEN_COUNT (2), BENCH_SIZE (for bench ensure), IMAGE (ubuntu-24-04-x64),
+PROJECT_NAME (Load Bear),
 CONTROLLER_KEY_NAME (load-bear-controller), ADMIN_SSH_KEY_FINGERPRINT (organizer
 key(s) saved in DigitalOcean, comma-separated), MAX_AGE_HOURS (6), DRY_RUN=1.
 """
@@ -27,6 +37,8 @@ from datetime import datetime, timedelta, timezone
 API = "https://api.digitalocean.com/v2"
 LOADGEN_TAG = "load-bear-loadgen"
 COMMON_TAG = "load-bear"
+BENCH_NAME = "load-bear-bench"   # also the droplet's second tag and its firewall's name
+PEERS = [LOADGEN_TAG, "load-bear-controller"]
 RUN_RE = re.compile(r"^load-bear-(\d{8}-\d{6})-\d+(?:-bench)?$")
 
 
@@ -155,6 +167,105 @@ def delete_loadgens():
             call("DELETE", f"/droplets/{d['id']}")
 
 
+def bench_droplet():
+    for d in list_all(f"/droplets?tag_name={BENCH_NAME}", "droplets"):
+        if d["name"] == BENCH_NAME and d["region"]["slug"] == env("REGION", "nyc1"):
+            return d
+    return None
+
+
+def wait_bench(did, minutes=10, up=True):
+    """Wait until no action (create, rebuild) is running on the droplet and, with up, it's running."""
+    deadline = time.time() + minutes * 60
+    while True:
+        d = call("GET", f"/droplets/{did}")["droplet"]
+        if not d.get("locked") and (not up or (d["status"] == "active" and private_ip(d))):
+            return d
+        if time.time() > deadline:
+            raise SystemExit(f"benchmark droplet not ready after {minutes} minutes (status {d['status']})")
+        time.sleep(5)
+
+
+def bench_firewall(did, locked):
+    """Only the load generators and the controller can reach the droplet. Before
+    lockdown it can reach anywhere (install.sh needs package mirrors); after,
+    only the load generators and the controller."""
+    dest = {"tags": PEERS} if locked else {"addresses": ["0.0.0.0/0", "::/0"]}
+    body = {
+        "name": BENCH_NAME, "droplet_ids": [did],
+        "inbound_rules": [
+            {"protocol": "tcp", "ports": "22", "sources": {"tags": PEERS}},
+            {"protocol": "tcp", "ports": "80", "sources": {"tags": [LOADGEN_TAG]}},
+            {"protocol": "icmp", "sources": {"tags": PEERS}},
+        ],
+        "outbound_rules": [
+            {"protocol": "tcp", "ports": "1-65535", "destinations": dest},
+            {"protocol": "udp", "ports": "1-65535", "destinations": dest},
+            {"protocol": "icmp", "destinations": dest},
+        ],
+    }
+    fw = find_one("/firewalls", "firewalls", BENCH_NAME)
+    if fw:
+        call("PUT", f"/firewalls/{fw['id']}", body)
+    else:
+        call("POST", "/firewalls", body)
+
+
+def ensure_bench():
+    region = env("REGION", "nyc1")
+    size = env("BENCH_SIZE")
+    image = env("IMAGE", "ubuntu-24-04-x64")
+    if not size:
+        raise SystemExit("set BENCH_SIZE")
+    d = bench_droplet()
+    if d and d["size_slug"] != size:
+        print(f"replacing {BENCH_NAME} ({d['size_slug']} -> {size}): new host, old scores are not comparable",
+              file=sys.stderr)
+        call("DELETE", f"/droplets/{d['id']}")
+        d = None
+    if d:
+        d = wait_bench(d["id"], up=False)
+        print(f"wiping {BENCH_NAME} (rebuild, same host)", file=sys.stderr)
+        call("POST", f"/droplets/{d['id']}/actions", {"type": "rebuild", "image": image})
+        time.sleep(10)
+    else:
+        vpc = find_one("/vpcs", "vpcs", f"load-bear-{region}")
+        if not vpc:
+            raise SystemExit(f"VPC load-bear-{region} not found; run infra/deploy.sh first")
+        key = find_one("/account/keys", "ssh_keys", env("CONTROLLER_KEY_NAME", "load-bear-controller"))
+        if not key:
+            raise SystemExit("controller SSH key not registered; run infra/deploy.sh first")
+        print(f"creating {BENCH_NAME} ({size}): new host", file=sys.stderr)
+        d = call("POST", "/droplets", {
+            "name": BENCH_NAME, "region": region, "size": size, "image": image, "vpc_uuid": vpc["id"],
+            "ssh_keys": [key["id"]] + admin_keys(), "tags": [COMMON_TAG, BENCH_NAME], "monitoring": False,
+        })["droplet"]
+        project = find_one("/projects", "projects", env("PROJECT_NAME", "Load Bear"))
+        if project:
+            call("POST", f"/projects/{project['id']}/resources", {"resources": [f"do:droplet:{d['id']}"]})
+    d = wait_bench(d["id"])
+    bench_firewall(d["id"], locked=False)   # after the wipe, so the last entry never gets the internet back
+    print(private_ip(d))
+
+
+def lockdown_bench():
+    d = bench_droplet()
+    if not d:
+        raise SystemExit(f"no {BENCH_NAME} droplet")
+    bench_firewall(d["id"], locked=True)
+
+
+def delete_bench():
+    d = bench_droplet()
+    if d:
+        print(f"deleting droplet {BENCH_NAME}", file=sys.stderr)
+        call("DELETE", f"/droplets/{d['id']}")
+    fw = find_one("/firewalls", "firewalls", BENCH_NAME)
+    if fw:
+        print(f"deleting firewall {BENCH_NAME}", file=sys.stderr)
+        call("DELETE", f"/firewalls/{fw['id']}")
+
+
 def janitor():
     """Delete per-run resources (named load-bear-<timestamp>-<n>) older than MAX_AGE_HOURS."""
     now = datetime.now(timezone.utc)
@@ -198,6 +309,12 @@ def main(argv):
         print(" ".join(private_ip(d) or "?" for d in loadgens()))
     elif argv[1:] == ["loadgens", "delete"]:
         delete_loadgens()
+    elif argv[1:] == ["bench", "ensure"]:
+        ensure_bench()
+    elif argv[1:] == ["bench", "lockdown"]:
+        lockdown_bench()
+    elif argv[1:] == ["bench", "delete"]:
+        delete_bench()
     elif argv[1:] == ["janitor"]:
         janitor()
     else:

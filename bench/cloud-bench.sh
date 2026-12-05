@@ -6,12 +6,14 @@
 #
 # Steps:
 #   1. Make sure the load generators exist (bench/do_infra.py) and are set up.
-#   2. Create a fresh benchmark droplet with terraform (bench/terraform)
+#   2. Wipe the benchmark droplet (bench/do_infra.py). It's the same droplet for
+#      every run, reinstalled from the image each time, so that every entry is
+#      measured on the same physical host
 #   3. Install and build the entry, then lock the droplet down so it can only
 #      talk to the load generators and controller
 #   4. Run find-limit.sh on load generator 0
-#   5. Copy results back and destroy the benchmark droplet. The load generators
-#      stay up for the next run
+#   5. Copy results back. The droplets stay up; the benchmark droplet stays
+#      locked down until the next run wipes it
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,8 +26,6 @@ export REGION="${REGION:-nyc1}" LOADGEN_SIZE="${LOADGEN_SIZE:-c-8}" LOADGEN_COUN
 IMAGE="${IMAGE:-ubuntu-24-04-x64}"
 K6_VERSION="${K6_VERSION:-2.2.0}"
 START_VUS="${START_VUS:-1000}"
-KEEP="${KEEP:-0}"
-TF="${TF:-terraform}"
 RESULTS_DIR="${RESULTS_DIR:-$ROOT/results/$SUB}"
 
 [[ "$SUB" =~ ^[a-z0-9]+([-.][a-z0-9]+)*$ ]] || { echo "bad submission name: $SUB"; exit 1; }
@@ -33,30 +33,19 @@ RESULTS_DIR="${RESULTS_DIR:-$ROOT/results/$SUB}"
 [[ "$MODE" == nginx || "$MODE" == direct ]] || { echo "mode must be nginx or direct"; exit 1; }
 [[ "$LOADGEN_COUNT" =~ ^[1-8]$ ]] || { echo "LOADGEN_COUNT must be 1-8"; exit 1; }
 [[ -z "${PR:-}" || "$PR" =~ ^[0-9]+$ ]] || { echo "PR must be a number"; exit 1; }
-command -v "$TF" >/dev/null || { echo "$TF not found"; exit 1; }
 
 RUN="load-bear-$(date -u +%Y%m%d-%H%M%S)-$RANDOM"
 WORK="${WORK_DIR:-$(mktemp -d)}"
 mkdir -p "$WORK"
-TFDIR="$WORK/tf"
-KEY="$WORK/id_ed25519"            # per-run key for the benchmark droplet
+KEY="$WORK/id_ed25519"            # per-run key: load generator 0 uses it to reach the other droplets
 SSH_COMMON=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
             -o ServerAliveInterval=30 -o ServerAliveCountMax=10 -o ConnectTimeout=10)
 BENCH=""
 
 say() { printf '\n[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
-on_bench() { ssh -i "$KEY" "${SSH_COMMON[@]}" "root@$BENCH" "$@"; }
+on_bench() { ssh "${SSH_COMMON[@]}" "root@$BENCH" "$@"; }                # controller's own key
 on_lg() { local ip=$1; shift; ssh "${SSH_COMMON[@]}" "root@$ip" "$@"; }  # controller's own key
-tf() { "$TF" -chdir="$TFDIR" "$@"; }
-
-destroy() {
-  [[ -f "$TFDIR/terraform.tfstate" ]] || return 0
-  for i in 1 2 3 4 5; do
-    tf destroy -auto-approve -input=false -no-color >"$WORK/destroy.log" 2>&1 && return 0
-    echo "destroy attempt $i failed:"; tail -n 5 "$WORK/destroy.log"; sleep $((i * 15))
-  done
-  return 1
-}
+infra() { python3 "$ROOT/bench/do_infra.py" "$@"; }
 
 cleanup() {
   local rc=$?
@@ -64,18 +53,10 @@ cleanup() {
   if [[ -n "${LG0:-}" ]]; then  # stop a benchmark that's still running on the load generator
     on_lg "$LG0" 'systemctl stop load-bear-bench 2>/dev/null; true' || true
   fi
-  if [[ "$KEEP" == 1 ]]; then
-    say "KEEP=1, leaving the benchmark droplet up: ssh -i $KEY root@${BENCH:-?}"
-    say "delete it later with: $TF -chdir=$TFDIR destroy"
-    exit $rc
-  fi
-  say "destroying the benchmark droplet"
-  if destroy; then
-    rm -rf "$WORK"
-  else
-    echo "terraform destroy failed; state kept in $TFDIR (the controller's janitor will retry)"
-    rc=1
-  fi
+  # The benchmark droplet stays up with the entry on it until the next run
+  # wipes it. Make sure it's cut off from the internet in the meantime.
+  if [[ -n "$BENCH" ]]; then infra bench lockdown || echo "warning: could not lock down the benchmark droplet"; fi
+  rm -rf "$WORK"
   exit $rc
 }
 trap cleanup EXIT
@@ -84,29 +65,15 @@ trap 'exit 130' INT TERM
 say "run $RUN: $SUB ($MODE), bench=$BENCH_SIZE, ${LOADGEN_COUNT}x$LOADGEN_SIZE load generators, $REGION"
 
 say "load generators"
-lg_ips="$(python3 "$ROOT/bench/do_infra.py" loadgens ensure)"   # NOTE: a failure here stops the script
+lg_ips="$(infra loadgens ensure)"   # NOTE: a failure here stops the script
 read -r -a LGS <<<"$lg_ips"
 LG0="${LGS[0]:?no load generators}"
 echo "load generators: ${LGS[*]}"
 
-say "creating the benchmark droplet"
+say "benchmark droplet"
 ssh-keygen -q -t ed25519 -N '' -f "$KEY" -C "$RUN"
-mkdir -p "$TFDIR"
-cp "$ROOT"/bench/terraform/*.tf "$TFDIR/"
-RUN="$RUN" REGION="$REGION" BENCH_SIZE="$BENCH_SIZE" IMAGE="$IMAGE" KEYFILE="$KEY.pub" PR="${PR:-}" \
-ADMIN_FPS="${ADMIN_SSH_KEY_FINGERPRINT:-}" \
-python3 - "$TFDIR/terraform.tfvars.json" <<'PY'
-import json, os, sys
-json.dump({"run_id": os.environ["RUN"], "region": os.environ["REGION"],
-           "bench_size": os.environ["BENCH_SIZE"], "image": os.environ["IMAGE"],
-           "ssh_public_key": open(os.environ["KEYFILE"]).read().strip(),
-           "pr": os.environ["PR"], "lockdown": False,
-           "admin_ssh_key_fingerprints": [f.strip() for f in os.environ["ADMIN_FPS"].split(",") if f.strip()]},
-          open(sys.argv[1], "w"), indent=1)
-PY
-tf init -input=false -no-color >/dev/null
-tf apply -auto-approve -input=false -no-color >"$WORK/apply.log" 2>&1 || { tail -n 30 "$WORK/apply.log"; exit 1; }
-BENCH="$(tf output -raw bench_private_ip)"
+BENCH="$(BENCH_SIZE="$BENCH_SIZE" IMAGE="$IMAGE" infra bench ensure)"
+[[ "$BENCH" =~ ^[0-9.]+$ ]] || { echo "no benchmark droplet"; exit 1; }
 echo "benchmark droplet: $BENCH"
 
 wait_ssh() {  # <name> <command...>
@@ -126,6 +93,15 @@ QUIET_APT='cloud-init status --wait >/dev/null 2>&1 || true
       pgrep -x unattended-upgr >/dev/null || break
     sleep 2
   done'
+on_bench "echo '$(cut -d' ' -f1,2 "$KEY.pub") load-bear-run' >> /root/.ssh/authorized_keys"
+open=0
+for _ in $(seq 1 24); do
+  if on_bench 'curl -fsS --max-time 5 https://github.com >/dev/null 2>&1'; then open=1; break; fi
+  sleep 5
+done
+(( open )) || { echo "the benchmark droplet can't reach the internet, so install.sh would fail"; exit 1; }
+BENCH_CPU="$(on_bench "grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs")"
+echo "benchmark droplet CPU: $BENCH_CPU"
 on_bench "$QUIET_APT"
 for ip in "${LGS[@]}"; do on_lg "$ip" "$QUIET_APT"; done
 
@@ -153,11 +129,7 @@ on_bench "cd /opt/load-bear && python3 seed/make_seed.py &&
 
 if [[ "${LOCKDOWN:-1}" == 1 ]]; then
   say "locking down the benchmark droplet"
-  python3 - "$TFDIR/terraform.tfvars.json" <<'PY'
-import json, sys
-p = sys.argv[1]; v = json.load(open(p)); v["lockdown"] = True; json.dump(v, open(p, "w"), indent=1)
-PY
-  tf apply -auto-approve -input=false -no-color >"$WORK/apply.log" 2>&1 || { tail -n 30 "$WORK/apply.log"; exit 1; }
+  infra bench lockdown
   locked=0
   for i in $(seq 1 24); do
     if ! on_bench 'curl -fsS --max-time 5 https://github.com >/dev/null 2>&1'; then locked=1; break; fi
@@ -218,6 +190,7 @@ on_bench "tar -C /var/lib/load-bear-metrics -czf - ." | tar -xzf - -C "$RESULTS_
 {
   echo "submission=$SUB mode=$MODE bench_size=$BENCH_SIZE loadgen=${LOADGEN_COUNT}x$LOADGEN_SIZE region=$REGION k6=$K6_VERSION"
   echo "image=$IMAGE run=$RUN budget=${BENCH_CPUS:-1}cpu/${BENCH_MEMORY:-2G}${CONFIRM_AT:+ confirm_at=$CONFIRM_AT}"
+  echo "cpu=$BENCH_CPU"
 } >"$RESULTS_DIR/meta.txt"
 
 if [[ -f "$RESULTS_DIR/score" ]]; then

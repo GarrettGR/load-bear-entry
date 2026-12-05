@@ -13,10 +13,10 @@ flowchart LR
     subgraph vpc ["DigitalOcean VPC load-bear-nyc1"]
         C["controller<br/>(always on)"]
         L["load generators<br/>(k6, kept warm between runs)"]
-        B["benchmark droplet<br/>(one per run)"]
+        B["benchmark droplet<br/>(one, wiped before each run)"]
     end
     C -- "polls comments, posts scores" --> GH
-    C -- "creates, sets up, destroys" --> B
+    C -- "wipes, sets up" --> B
     C -- "creates, sets up" --> L
     L -- "HTTP load, resets between probes" --> B
 ```
@@ -25,7 +25,7 @@ flowchart LR
 |---|---|---|
 | `load-bear-controller` | always on (s-1vcpu-1gb) | Watches PRs for `/benchmark` approvals, queues runs, creates and deletes the other droplets, posts scores |
 | `load-bear-loadgen-N` | created on demand, deleted after 10 idle minutes (two c-8: 8 dedicated vCPUs, 16 GB each) | Run k6 |
-| `load-bear-<timestamp>-bench` | one per benchmark run (c-2: 2 dedicated vCPUs, 4 GB, limited to 1 CPU and 2 GB) | Runs the entry being measured, then gets destroyed |
+| `load-bear-bench` | created by the first run and kept for the whole event (c-2: 2 dedicated vCPUs, 4 GB, limited to 1 CPU and 2 GB) | Runs the entry being measured. Reinstalled from the image before every run |
 
 GitHub Actions does very little: it runs the correctness tests and posts the
 approval request comment. Nothing waits on a runner during a benchmark, and
@@ -46,10 +46,9 @@ sequenceDiagram
     O->>GH: reads the diff, comments /benchmark SHA
     C->>GH: sees the comment (polls every 30 s), reacts, queues
     C->>GH: waits for the tests to pass
-    C->>DO: load generators up, fresh benchmark droplet
+    C->>DO: load generators up, benchmark droplet wiped
     C->>DO: install, build, lock down, find-limit.sh
     DO-->>C: results
-    C->>DO: destroy benchmark droplet
     C->>GH: score comment and benchmark status
 ```
 
@@ -72,21 +71,23 @@ sequenceDiagram
 4. The controller checks out `main`, swaps in only the PR's submission folder,
    and runs `bench/cloud-bench.sh`, which:
    - starts the load generators if they aren't already up;
-   - creates a fresh benchmark droplet with Terraform (`bench/terraform`);
+   - wipes the benchmark droplet back to a clean Ubuntu image
+     (`bench/do_infra.py bench ensure`);
    - installs and builds the entry, then cuts the droplet off from everything
      except the load generators and controller;
-   - runs `bench/find-limit.sh`, and destroys the droplet.
+   - runs `bench/find-limit.sh`. The droplet stays up, still cut off, until
+     the next run wipes it.
 5. The score goes on the PR as a comment and as a `benchmark` commit status.
    Full logs stay on the controller in `/var/lib/load-bear/results/`.
 
 If the PR is closed or gets a new commit while its run is queued or running,
-the run is cancelled and its droplet destroyed.
+the run is cancelled.
 
 ### What to look for before approving
 
 A submission's `install.sh` runs as root on the benchmark droplet, with
-internet access, before the lockdown. The droplet is thrown away afterwards
-and holds no secrets, so the risk isn't to us. It's to the fairness of the
+internet access, before the lockdown. The droplet is wiped before the next
+run and holds no secrets, so the risk isn't to us. It's to the fairness of the
 number. Things that should make you stop:
 
 - `install.sh` leaving anything behind that keeps running: a systemd unit, a
@@ -103,8 +104,8 @@ number. Things that should make you stop:
 ### Final scores
 
 `/benchmark <sha> final` runs the full search once, then `FINAL_RUNS - 1` more
-five-minute holds at the level it found (default 3 runs in total), each on a
-fresh droplet, and reports the median. These runs go to the front of the
+five-minute holds at the level it found (default 3 runs in total), each after
+a fresh wipe, and reports the median. These runs go to the front of the
 queue so they happen back to back. The result is a separate comment and a
 separate `benchmark-final` status, so the provisional score stays visible.
 
@@ -192,11 +193,33 @@ every k6 log, the entry's server log and the controller's run log.
 - The controller runs all the time.
 - Load generators run while there's work and for 10 minutes after
   (`LOADGEN_IDLE_MINUTES`).
-- Each benchmark droplet lives for one run, 20 to 30 minutes (see Capacity).
+- The benchmark droplet runs all the time once the first run has created it.
+  Nothing deletes it automatically. After the event, delete it with
+  `python3 bench/do_infra.py bench delete` on the controller.
 - Once an hour the controller deletes anything from a crashed run that's more
   than 6 hours old.
 
 ## Hardware
+
+### One benchmark droplet for everyone
+
+Every entry is measured on the same droplet. That's deliberate. Two `c-2`
+droplets can land on hosts with different CPUs (we've seen a Xeon Platinum
+8168 and an 8280 in the same region on the same day), and the same commit of
+the example scored 9,000, 6,250 and 6,000 users on three separate droplets.
+On one droplet the scores are comparable with each other, whichever host it
+happens to be.
+
+Before each run the controller wipes it with DigitalOcean's rebuild action.
+That reinstalls the Ubuntu image, so nothing from the previous entry
+survives, but the droplet stays on the same physical host. It takes about
+half a minute.
+
+So don't delete `load-bear-bench` or change `BENCH_SIZE` during the event. A
+new droplet is a new host, and scores from before and after can't be
+compared. If it does have to be replaced, re-run everything that matters. The
+CPU model is printed in each run's log and in the Environment section of the
+score comment, so a change shows up.
 
 The benchmark droplet is a `c-2`: 2 dedicated vCPUs and 4 GB. DigitalOcean's
 dedicated sizes start there, and dedicated CPUs keep the numbers steady (on

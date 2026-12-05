@@ -18,8 +18,7 @@ of this. Install k6 and run `load.js` as shown in the main README.
 | `nginx.conf` | benchmark machine | The optional reverse proxy |
 | `monitor.py` | benchmark machine | Samples the entry's CPU and memory during each run, from outside its CPU budget |
 | `cloud-bench.sh` | controller | Does all of the above on DigitalOcean for one entry |
-| `do_infra.py` | controller | Creates and deletes load generators, cleans up after crashed runs |
-| `terraform/` | controller | The per-run benchmark droplet and its firewall |
+| `do_infra.py` | controller | Creates and deletes load generators, wipes and locks down the benchmark droplet |
 | `controller/` | controller | The service that turns `/benchmark` comments into runs |
 | `report.py` | controller | Turns a results folder into the PR comment |
 
@@ -28,7 +27,7 @@ How they fit together during one run:
 ```mermaid
 flowchart TD
     CB["cloud-bench.sh (controller)"] --> DI["do_infra.py: load generators exist?"]
-    CB --> TF["terraform: new benchmark droplet"]
+    CB --> TF["do_infra.py: wipe the benchmark droplet"]
     CB --> SL["setup-loadgen.sh (each load generator)"]
     CB --> DP["deploy.sh (benchmark droplet):<br/>install.sh, build.sh, systemd unit, Nginx"]
     CB --> FL["find-limit.sh (load generator 0)"]
