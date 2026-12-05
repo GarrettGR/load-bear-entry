@@ -1,0 +1,88 @@
+name: benchmark PR
+
+# Posts the approval request on submission PRs. On every push it checks the
+# PR's layout, sets a pending `benchmark` status, and posts (or updates) a
+# comment with the command that approves that exact commit:
+#
+#   /benchmark <sha>
+#
+# The controller droplet (bench/controller/controller.py) picks up that comment
+# and runs the benchmark. This workflow only reads the PR's files; the workflow
+# itself and check_pr.py come from main, and it has no secrets.
+run-name: "benchmark PR #${{ github.event.pull_request.number }} @ ${{ github.event.pull_request.head.sha }}"
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: benchmark-request-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  request:
+    name: request approval
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+      pull-requests: write
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4   # base branch (trusted), not the PR
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch PR commit (files only)
+        run: |
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" fetch --no-tags origin "+refs/pull/$PR/head:refs/remotes/pr/head"
+          git cat-file -e "$SHA^{commit}"
+
+      - id: detect
+        name: Check layout (trusted check_pr.py from main)
+        run: |
+          rm -rf submissions
+          git checkout "$SHA" -- submissions/
+          python3 .github/scripts/check_pr.py "$BASE_SHA" "$SHA" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Ask a maintainer for approval
+        if: steps.detect.outputs.harness_only == 'false'
+        env:
+          FOLDER: ${{ steps.detect.outputs.folder }}
+          MODE: ${{ steps.detect.outputs.mode }}
+        run: |
+          short="${SHA:0:12}"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            -f state=pending -f context=benchmark \
+            -f description="Awaiting maintainer approval (/benchmark $short)"
+          marker='<!-- load-bear-request -->'
+          body="$(cat <<EOF
+          $marker
+          Ready to benchmark \`$FOLDER\` ($MODE) at commit \`$short\`.
+
+          Maintainers: once you've looked over the changes (\`install.sh\`, \`build.sh\` and \`start.sh\` run as root on the benchmark machine), approve it by commenting:
+
+          \`\`\`
+          /benchmark $short
+          \`\`\`
+
+          That approves this commit only. A new push replaces this comment and needs a new approval. For the final (3-run median) score, use \`/benchmark $short final\`.
+          EOF
+          )"
+          body="$(printf '%s\n' "$body" | sed 's/^          //')"
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+                 --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | tail -n 1)
+          if [[ -n "$id" ]]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="$body" >/dev/null
+          fi

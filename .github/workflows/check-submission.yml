@@ -1,0 +1,61 @@
+name: check submission
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Submissions are untrusted code: no secrets, read-only token.
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  layout:
+    name: PR layout
+    runs-on: ubuntu-24.04
+    outputs:
+      folder: ${{ steps.detect.outputs.folder }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: detect
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 .github/scripts/check_pr.py "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: install, build, test
+    needs: layout
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FOLDER: ${{ needs.layout.outputs.folder }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache seed database
+        id: seed-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            seed/events.db
+            seed/tokens.json
+          key: seed-${{ hashFiles('seed/make_seed.py', 'schema.sql') }}
+
+      - name: Build seed database
+        if: steps.seed-cache.outputs.cache-hit != 'true'
+        run: python3 seed/make_seed.py
+
+      - name: install.sh (as root)
+        run: sudo bash "$FOLDER/install.sh"
+
+      - name: build.sh + start.sh + test suite
+        run: bash test/run.sh "$FOLDER"
