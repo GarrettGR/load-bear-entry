@@ -111,7 +111,9 @@ fi
 bash "$ROOT/bench/reset.sh"
 
 pid="$(systemctl show -p MainPID --value load-bear)"
-allowed="$(awk '/^Cpus_allowed_list/ {print $2}' "/proc/$pid/status")"
+# taskset reports the CPUs the process can really run on (its affinity minus
+# offline CPUs). Cpus_allowed_list in /proc still lists the offline ones.
+allowed="$(taskset -cp "$pid" | awk '{print $NF}')"
 [[ "$allowed" == "$cpus" ]] || { echo "service runs on CPUs '$allowed', expected '$cpus'"; exit 1; }
 grep -q "/load-bear.slice/" "/proc/$pid/cgroup" || { echo "service is not in load-bear.slice"; exit 1; }
 if [[ "$MODE" == nginx ]]; then
