@@ -4,7 +4,8 @@
     python3 bench/monitor.py <out.jsonl> [cgroup dir] [interval seconds]
 
 Writes one JSON object per line until killed. The cgroup defaults to
-/sys/fs/cgroup/load-bear.slice (the entry and Nginx, see deploy.sh). Run it
+/sys/fs/cgroup/load.slice/load-bear.slice (the entry and Nginx, see deploy.sh;
+systemd nests a slice called load-bear under one called load). Run it
 outside that slice, pinned to another CPU, so it doesn't use the entry's budget;
 cloud-bench.sh does that with systemd-run.
 
@@ -24,6 +25,9 @@ import sys
 import time
 
 CLK = os.sysconf("SC_CLK_TCK")
+
+
+SLICE_DIRS = ["/sys/fs/cgroup/load.slice/load-bear.slice", "/sys/fs/cgroup/load-bear.slice"]
 
 
 def read(path):
@@ -122,7 +126,8 @@ def sample(cg, cpus, t0):
 
 def main():
     out = sys.argv[1]
-    cg = sys.argv[2] if len(sys.argv) > 2 else "/sys/fs/cgroup/load-bear.slice"
+    cg = sys.argv[2] if len(sys.argv) > 2 else next(
+        (d for d in SLICE_DIRS if os.path.isdir(d)), SLICE_DIRS[0])
     interval = float(sys.argv[3]) if len(sys.argv) > 3 else 2.0
     cpus = cpus_of(cg)
     t0 = time.monotonic()

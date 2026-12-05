@@ -120,6 +120,7 @@ if [[ "$MODE" == nginx ]]; then
   npid="$(systemctl show -p MainPID --value nginx)"
   grep -q "/load-bear.slice/" "/proc/$npid/cgroup" || { echo "nginx is not in load-bear.slice"; exit 1; }
 fi
-swapmax=/sys/fs/cgroup/load-bear.slice/memory.swap.max   # absent when the kernel has no swap accounting
+# The slice's cgroup is /load.slice/load-bear.slice: systemd nests on the dash.
+swapmax="/sys/fs/cgroup$(systemctl show -p ControlGroup --value load-bear.slice)/memory.swap.max"   # absent when the kernel has no swap accounting
 [[ ! -e "$swapmax" || "$(cat "$swapmax")" == 0 ]] || { echo "swap limit not applied"; exit 1; }
 echo "==> deployed $(basename "$SUB") ($MODE), CPUs $allowed, memory max $(systemctl show -p MemoryMax --value load-bear.slice)"
